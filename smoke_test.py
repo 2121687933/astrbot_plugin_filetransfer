@@ -80,6 +80,9 @@ def build_stub(root: Path) -> None:
                     raise TypeError(f"handler {fn.__name__} 必须是 async 函数")
                 self.commands.append(name)
                 RAW.append(("command", name, fn.__name__))
+                for extra in (alias or ()):
+                    self.commands.append(extra)
+                    RAW.append(("command", extra, fn.__name__))
                 return fn
 
             return deco
