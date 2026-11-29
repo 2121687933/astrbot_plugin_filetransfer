@@ -376,8 +376,7 @@ class FileTransferPlugin(Star):
                 "② 文件和机器人是不是同一台机器；③ 配置里换个 send_mode 试试。"
             )
 
-    @filter.command("fileget")
-    @filter.command("取")
+    @filter.command("fileget", alias={"取"})
     async def cmd_get(self, event: AstrMessageEvent):
         """把服务器上的文件发到当前会话。"""
         async for item in self._impl_get(event, ("fileget", "取", "fget")):
@@ -451,8 +450,7 @@ class FileTransferPlugin(Star):
             text = text[:3500] + "\n…太长了，先 /取 指定文件。"
         yield event.plain_result(text)
 
-    @filter.command("filelist")
-    @filter.command("目录")
+    @filter.command("filelist", alias={"目录"})
     async def cmd_ls(self, event: AstrMessageEvent):
         """列目录。"""
         async for item in self._impl_ls(event, ("filelist", "目录", "ls")):
@@ -494,8 +492,7 @@ class FileTransferPlugin(Star):
                 + "\n\n提示：直接发文件，或者引用那条文件消息再打 /存。"
             )
 
-    @filter.command("filestore")
-    @filter.command("存")
+    @filter.command("filestore", alias={"存"})
     async def cmd_save(self, event: AstrMessageEvent):
         """把聊天里的文件存到服务器。"""
         async for item in self._impl_save(event, ("filestore", "存", "save")):
@@ -590,8 +587,7 @@ class FileTransferPlugin(Star):
                     return str(value)
         return ""
 
-    @filter.command("filerelay")
-    @filter.command("转")
+    @filter.command("filerelay", alias={"转"})
     async def cmd_relay(self, event: AstrMessageEvent):
         """把服务器文件发到别的群或 QQ。"""
         async for item in self._impl_relay(event, ("filerelay", "转", "fsend")):
@@ -658,8 +654,7 @@ class FileTransferPlugin(Star):
                 + "\n".join(f"· {a}" for a in result.attempts[:5])
             )
 
-    @filter.command("filezip")
-    @filter.command("打包")
+    @filter.command("filezip", alias={"打包"})
     async def cmd_zip(self, event: AstrMessageEvent):
         """打包目录再发。"""
         async for item in self._impl_zip(event, ("filezip", "打包", "zip")):
@@ -684,8 +679,7 @@ class FileTransferPlugin(Star):
         lines.append("用 /取 #编号 可以把它们再发出去（比如 /取 #3）。")
         yield event.plain_result("\n".join(lines))
 
-    @filter.command("fileinbox")
-    @filter.command("收件箱")
+    @filter.command("fileinbox", alias={"收件箱"})
     async def cmd_inbox(self, event: AstrMessageEvent):
         """看最近收到的文件。"""
         async for item in self._impl_inbox(event, ("fileinbox", "收件箱", "inbox")):
@@ -723,8 +717,7 @@ class FileTransferPlugin(Star):
                 lines.append("sha256：算不出来")
         yield event.plain_result("\n".join(lines))
 
-    @filter.command("fileinfo")
-    @filter.command("文件信息")
+    @filter.command("fileinfo", alias={"文件信息"})
     async def cmd_info(self, event: AstrMessageEvent):
         """看文件信息。"""
         async for item in self._impl_info(event, ("fileinfo", "文件信息", "finfo")):
@@ -768,8 +761,7 @@ class FileTransferPlugin(Star):
             pass
         yield event.plain_result(text)
 
-    @filter.command("filehelp")
-    @filter.command("文件帮助")
+    @filter.command("filehelp", alias={"文件帮助"})
     async def cmd_help(self, event: AstrMessageEvent):
         """帮助。"""
         async for item in self._impl_help(event, ("filehelp", "文件帮助", "fhelp")):
