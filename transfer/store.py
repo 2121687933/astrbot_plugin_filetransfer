@@ -123,7 +123,7 @@ class FileStore:
 
     def get(self, ident: str) -> Optional[StoredFile]:
         """按 id 取记录。"""
-        key = str(ident).strip().lstrip("#")
+        key = str(ident).strip().lstrip("#＃")
         for item in self.load():
             if item.id == key:
                 return item
