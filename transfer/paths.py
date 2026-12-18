@@ -95,6 +95,14 @@ class PathDenied(Exception):
         self.reason = reason
 
 
+class ZipLimitExceeded(Exception):
+    """压缩包写到一半就超过大小上限。"""
+
+    def __init__(self, size: int) -> None:
+        super().__init__(f"压缩包超过大小上限（已写 {size} 字节）")
+        self.size = size
+
+
 @dataclass
 class FileMeta:
     """发给 QQ 之前整理出来的文件信息。"""
@@ -290,25 +298,75 @@ def sha256_file(path: Path, chunk: int = 1 << 20, limit: Optional[int] = None) -
     return digest.hexdigest()
 
 
-def make_zip(paths: Sequence[Path], out_path: Path) -> Tuple[Path, int]:
-    """把若干文件/目录打成一个 zip，返回 (zip 路径, 压缩后大小)。"""
+def _zip_allowed(
+    path: Path,
+    roots: Optional[Sequence[Path]],
+    allow_all: bool,
+) -> bool:
+    """打包前再检查一次：不把敏感文件、目录外文件或符号链接放进压缩包。"""
+    try:
+        if path.is_symlink():
+            return False
+        real = path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if _hit_sensitive(real):
+        return False
+    if roots is not None and not allow_all:
+        for root in roots:
+            try:
+                real.relative_to(Path(root).resolve(strict=False))
+                return True
+            except (ValueError, OSError, RuntimeError):
+                continue
+        return False
+    return True
+
+
+def make_zip(
+    paths: Sequence[Path],
+    out_path: Path,
+    roots: Optional[Sequence[Path]] = None,
+    allow_all: bool = False,
+    max_bytes: int = 0,
+) -> Tuple[Path, int]:
+    """把若干文件/目录打成一个 zip，返回 (zip 路径, 压缩后大小)。
+
+    ``roots`` 给出时只打包允许目录内的真实文件（跳过符号链接、敏感文件）；
+    ``max_bytes > 0`` 时写到超限会抛 ``ZipLimitExceeded``，避免先把超大目录压完。
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-        for item in paths:
-            if item.is_dir():
-                base = item.parent
-                for sub in item.rglob("*"):
-                    if not sub.is_file():
+    try:
+        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            for item in paths:
+                if item.is_symlink():
+                    continue
+                if item.is_dir():
+                    base = item.parent
+                    for sub in item.rglob("*"):
+                        if not sub.is_file() or not _zip_allowed(sub, roots, allow_all):
+                            continue
+                        try:
+                            zf.write(sub, sub.relative_to(base).as_posix())
+                        except (OSError, ValueError):
+                            continue
+                        if max_bytes > 0 and zf.fp is not None and zf.fp.tell() > max_bytes:
+                            raise ZipLimitExceeded(zf.fp.tell())
+                elif item.is_file():
+                    if not _zip_allowed(item, roots, allow_all):
                         continue
                     try:
-                        zf.write(sub, sub.relative_to(base).as_posix())
+                        zf.write(item, item.name)
                     except (OSError, ValueError):
                         continue
-            elif item.is_file():
-                try:
-                    zf.write(item, item.name)
-                except (OSError, ValueError):
-                    continue
+                    if max_bytes > 0 and zf.fp is not None and zf.fp.tell() > max_bytes:
+                        raise ZipLimitExceeded(zf.fp.tell())
+    except Exception:
+        try:
+            out_path.unlink()
+        except OSError:
+            pass
+        raise
     return out_path, out_path.stat().st_size if out_path.exists() else 0
 
 
