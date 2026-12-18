@@ -48,6 +48,7 @@ def register(*args, **kwargs):
 
 from transfer.paths import (                          # noqa: E402
     PathDenied,
+    ZipLimitExceeded,
     describe,
     fmt_size,
     fmt_time,
@@ -68,6 +69,7 @@ from transfer.senders import (                        # noqa: E402
 from transfer.store import FileStore                  # noqa: E402
 
 PLUGIN_NAME = "astrbot_plugin_filetransfer"
+PLUGIN_VERSION = "1.2.0"
 
 # 单次 /取 最多发几个文件，防止被一次刷爆
 MAX_FILES_PER_REQUEST = 10
@@ -128,7 +130,7 @@ def _strip_command(text: str, names: Sequence[str]) -> str:
     return raw
 
 
-@register(PLUGIN_NAME, "大肥鱼", "把服务器上的文件发到 QQ，也能收 QQ 文件", "1.0.0")
+@register(PLUGIN_NAME, "大肥鱼", "把服务器上的文件发到 QQ，也能收 QQ 文件", PLUGIN_VERSION)
 class FileTransferPlugin(Star):
     """服务器 ⇄ QQ 的文件搬运工。"""
 
@@ -263,8 +265,9 @@ class FileTransferPlugin(Star):
     def _pick_cached(self, event: AstrMessageEvent, raw: str) -> Optional[Path]:
         key = str(getattr(event, "unified_msg_origin", "") or "default")
         entries = self._dir_cache.get(key, [])
-        token = str(raw).strip().lstrip("#＃")
-        if not token.isdigit():
+        token = str(raw).strip()
+        # #编号 专门留给收件箱，避免和 /目录 的序号打架
+        if token.startswith(("#", "＃")) or not token.isdigit():
             return None
         idx = int(token) - 1
         if 0 <= idx < len(entries):
@@ -294,11 +297,31 @@ class FileTransferPlugin(Star):
         allow_all = self._conf_bool("allow_all_paths", False)
 
         for token in tokens:
+            if token.startswith(("#", "＃")):
+                rec = self.store.get(token)
+                if rec is None:
+                    errors.append(f"{token}：收件箱里没这个编号，先 /收件箱 看看。")
+                    continue
+                try:
+                    raw_path = Path(rec.path)
+                    real = raw_path.resolve(strict=False)
+                    upload_root = self.store.upload_dir.resolve(strict=False)
+                    real.relative_to(upload_root)
+                    if raw_path.is_symlink():
+                        raise ValueError("symlink")
+                except (OSError, ValueError, RuntimeError):
+                    errors.append(f"{token}：收件箱记录指向了目录外，已拒绝。")
+                    continue
+                if not real.is_file():
+                    errors.append(f"{token}：收件箱里的这个文件已经不在了。")
+                    continue
+                paths.append(real)
+                continue
             picked = self._pick_cached(event, token)
             if picked is not None:
                 paths.append(picked)
                 continue
-            if token.lstrip("#＃").isdigit() and len(token) <= 4:
+            if token.isdigit() and len(token) <= 4:
                 # 像是序号但缓存里没有
                 errors.append(f"{token}：当前没有目录列表，先 /目录 看一下。")
                 continue
@@ -326,8 +349,8 @@ class FileTransferPlugin(Star):
         tokens = _split_args(raw)
         if not tokens:
             yield event.plain_result(
-                "用法：/取 <服务器路径> [更多路径…]\n"
-                "也可以 /目录 看列表，然后 /取 3 直接取第 3 个。"
+                "用法：/取 <服务器路径 | 目录序号 | #收件箱编号> [更多…]\n"
+                "也可以 /目录 看列表，然后 /取 3 直接取第 3 个；/取 #3 是收件箱第 3 个。"
             )
             return
 
@@ -367,6 +390,13 @@ class FileTransferPlugin(Star):
             if errors:
                 lines.append("另外：" + "；".join(errors))
             yield event.plain_result("\n".join(lines))
+        elif result.sent:
+            self._stats["sent"] += result.sent
+            self._stats["failed"] += 1
+            detail = "\n".join(f"· {line}" for line in result.attempts[:6])
+            yield event.plain_result(
+                f"只发出 {result.sent}/{len(items)} 个，剩下这些没成：\n{detail}"
+            )
         else:
             self._stats["failed"] += 1
             detail = "\n".join(f"· {line}" for line in result.attempts[:6])
@@ -511,8 +541,8 @@ class FileTransferPlugin(Star):
         tokens = _split_args(raw)
         if len(tokens) < 2:
             yield event.plain_result(
-                "用法：/转 <群号 或 @某人 或 QQ号> <文件路径…>\n"
-                "比如 /转 123456789 /root/report.pdf"
+                "用法：/转 <群号 | qQQ号 | @某人> <文件路径 | 目录序号 | #收件箱编号…>\n"
+                "比如 /转 123456789 /root/report.pdf，或 /转 q10001 #3"
             )
             return
 
@@ -531,12 +561,22 @@ class FileTransferPlugin(Star):
             )
             return
 
-        items = [(p, safe_name(p.name)) for p in files[:MAX_FILES_PER_REQUEST]]
+        if len(files) > MAX_FILES_PER_REQUEST:
+            errors.append(f"一次最多转 {MAX_FILES_PER_REQUEST} 个，多余的没带。")
+            files = files[:MAX_FILES_PER_REQUEST]
+        items = [(p, safe_name(p.name)) for p in files]
         result = await deliver(event, target, items, self._send_cfg(), logger.info)
         if result.ok:
             self._stats["sent"] += len(items)
             yield event.plain_result(
                 f"已把 {len(items)} 个文件发到{target.label}，通道：{result.strategy}"
+            )
+        elif result.sent:
+            self._stats["sent"] += result.sent
+            self._stats["failed"] += 1
+            yield event.plain_result(
+                f"只发出 {result.sent}/{len(items)} 个到{target.label}，剩下没成：\n"
+                + "\n".join(f"· {a}" for a in result.attempts[:6])
             )
         else:
             self._stats["failed"] += 1
@@ -544,28 +584,69 @@ class FileTransferPlugin(Star):
                 f"发到{target.label}失败：\n" + "\n".join(f"· {a}" for a in result.attempts[:6])
             )
 
+    def _target_umo(self, event: AstrMessageEvent, kind: str, ident: str) -> str:
+        """按 AstrBot 的 unified_msg_origin 格式拼目标会话标识。"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if ":" not in umo:
+            return ""
+        prefix = umo.split(":", 1)[0]
+        mtype = "GroupMessage" if kind == "group" else "FriendMessage"
+        return f"{prefix}:{mtype}:{ident}"
+
     def _parse_target(self, event: AstrMessageEvent, token: str) -> Tuple[Optional[Target], str]:
         text = str(token or "").strip()
         if not text:
             return None, "空的目标。"
+        low = text.lower()
 
         # @某人：从消息链里找 At 段对应的 QQ 号
-        if text.startswith("@") or text in ("群", "这里"):
+        if text.startswith("@"):
             uid = self._at_target(event, text)
             if uid:
-                return Target(kind="private", ident=uid), ""
-            if text in ("群", "这里"):
-                cur = current_target(event)
-                if cur is not None and cur.kind == "group":
-                    return cur, ""
-            return None, "没认出 @ 的是谁，直接写数字 QQ 号或群号。"
+                return Target(
+                    kind="private", ident=uid,
+                    umo=self._target_umo(event, "private", uid),
+                ), ""
+            return None, "没认出 @ 的是谁，直接写 qQQ号 或群号。"
+
+        # 当前这个群 / 这里
+        if text in ("群", "这里"):
+            cur = current_target(event)
+            if cur is not None and cur.kind == "group":
+                return cur, ""
+            return None, "当前不是群聊，写群号或 @某人 吧。"
+
+        # q123 / qq123 / 私聊123：明确发私聊
+        for prefix in ("qq", "q", "私聊"):
+            if low.startswith(prefix):
+                digits = text[len(prefix):].strip().lstrip("#＃")
+                if digits.isdigit():
+                    return Target(
+                        kind="private", ident=digits,
+                        umo=self._target_umo(event, "private", digits),
+                    ), ""
+                if prefix != "q":
+                    return None, f"目标不是数字：{text}（比如 q123456 或 群123456）"
+
+        # 群123 / 群#123：明确发群
+        if text.startswith("群"):
+            digits = text[1:].strip().lstrip("#＃")
+            if digits.isdigit():
+                return Target(
+                    kind="group", ident=digits,
+                    umo=self._target_umo(event, "group", digits),
+                ), ""
+            return None, f"目标不是数字：{text}（比如 群123456）"
 
         digits = text.lstrip("#＃")
         if not digits.isdigit():
-            return None, f"目标不是数字：{text}（写群号或 QQ 号）"
+            return None, f"目标不是数字：{text}（写群号、qQQ号，或 @某人）"
 
-        # 数字既可能是群也可能是 QQ。默认当群；私聊用 "q123456" 明确指定
-        return Target(kind="group", ident=digits), ""
+        # 纯数字默认当群；私聊用 q123456 / 私聊123456 明确指定
+        return Target(
+            kind="group", ident=digits,
+            umo=self._target_umo(event, "group", digits),
+        ), ""
 
     def _at_target(self, event: AstrMessageEvent, text: str) -> str:
         """从消息链的 At 段里拿 QQ 号。"""
@@ -614,6 +695,8 @@ class FileTransferPlugin(Star):
             return
 
         max_mb = self._conf_int("max_zip_mb", 200)
+        roots = self._roots()
+        allow_all = self._conf_bool("allow_all_paths", False)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self._tmp_dir.mkdir(parents=True, exist_ok=True)
         zip_name = safe_name(f"打包-{stamp}.zip")
@@ -621,8 +704,14 @@ class FileTransferPlugin(Star):
 
         try:
             await asyncio.get_running_loop().run_in_executor(
-                None, make_zip, paths, zip_path
+                None, make_zip, paths, zip_path, roots, allow_all,
+                max_mb * 1024 * 1024 if max_mb > 0 else 0,
             )
+        except ZipLimitExceeded as exc:
+            yield event.plain_result(
+                f"打包超过上限 {max_mb}MB，已经停手了（写到 {fmt_size(getattr(exc, 'size', 0))}）。"
+            )
+            return
         except Exception as exc:                      # noqa: BLE001
             yield event.plain_result(f"打包失败：{exc}")
             return
@@ -643,7 +732,10 @@ class FileTransferPlugin(Star):
         if target is None:
             yield event.plain_result("认不出这个会话。")
             return
-        result = await deliver(event, target, [(zip_path, zip_name)], self._send_cfg(), logger.info)
+        send_cfg = self._send_cfg()
+        if max_mb > 0:
+            send_cfg.max_mb = max_mb
+        result = await deliver(event, target, [(zip_path, zip_name)], send_cfg, logger.info)
         if result.ok:
             self._stats["sent"] += 1
             yield event.plain_result(f"打包好了，{fmt_size(size)}，已发送。")
@@ -712,7 +804,10 @@ class FileTransferPlugin(Star):
         ]
         if not meta.is_dir:
             try:
-                lines.append(f"sha256：{sha256_file(path, limit=128 * 1024 * 1024)}")
+                digest = await asyncio.to_thread(
+                    sha256_file, path, 1 << 20, 128 * 1024 * 1024
+                )
+                lines.append(f"sha256：{digest}")
             except OSError:
                 lines.append("sha256：算不出来")
         yield event.plain_result("\n".join(lines))
@@ -740,16 +835,16 @@ class FileTransferPlugin(Star):
 
         text = (
             "文件传输\n"
-            "/取 <路径|序号> — 把服务器上的文件发到这里\n"
+            "/取 <路径|序号|#收件箱编号> — 把服务器上的文件发到这里\n"
             "/目录 [路径] — 列目录，带序号\n"
-            "/打包 <路径…> — 目录打成 zip 再发\n"
-            "/转 <群号|@某人> <路径…> — 发到别的群或 QQ\n"
-            "/存 [新名字] — 把这条消息里的文件存到服务器\n"
+            "/打包 <路径…> — 目录打成 zip 再发（不会打包敏感文件和软链接）\n"
+            "/转 <群号|qQQ号|@某人> <路径|序号|#编号…> — 发到别的群或 QQ\n"
+            "/存 [新名字] — 把这条消息里的文件存到服务器（支持引用回复）\n"
             "/收件箱 — 看最近存下来的文件\n"
-            "/文件信息 <路径> — 大小、修改时间、sha256\n"
+            "/文件信息 <路径|序号|#编号> — 大小、修改时间、sha256\n"
             "\n"
             f"可访问范围：{scope}\n"
-            f"单文件上限：{self._conf_int('max_file_mb', 100)}MB\n"
+            f"单文件上限：{self._conf_int('max_file_mb', 100)}MB｜打包上限：{self._conf_int('max_zip_mb', 200)}MB\n"
             f"发送通道：{self._conf('send_mode', 'auto')}"
         )
         try:
