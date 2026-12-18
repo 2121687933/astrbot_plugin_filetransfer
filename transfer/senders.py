@@ -21,9 +21,11 @@ QQ 侧有两条主路，互相兜底：
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib
 import inspect
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -214,7 +216,7 @@ async def _send_via_onebot_action(
 
     if base64_inline:
         try:
-            raw = path.read_bytes()
+            raw = await asyncio.to_thread(path.read_bytes)
         except OSError as exc:
             return False, f"读取文件失败：{exc}"
         if len(raw) > BASE64_LIMIT:
@@ -295,7 +297,8 @@ async def _send_via_native(event: Any, target: Target, path: Path, name: str) ->
 
     同会话优先 ``event.send()``：QQ 官方机器人不支持 ``context.send_message``
     （AstrBot 的文档里明说了），而且被动回复窗口内只有 event.send 发得出去。
-    跨会话才退到 ``context.send_message``。
+    跨会话必须用 ``context.send_message(target.umo, chain)``，绝不能拿当前会话的
+    event.send 误发到原会话。
     """
     try:
         chain = _build_file_chain(path, name)
@@ -303,8 +306,14 @@ async def _send_via_native(event: Any, target: Target, path: Path, name: str) ->
         return False, f"构造文件消息失败：{str(exc)[:160]}"
 
     event_umo = str(getattr(event, "unified_msg_origin", "") or "")
-    umo = str(event_umo or target.umo)
-    same_session = not target.umo or not event_umo or target.umo == event_umo
+    if target.umo and event_umo:
+        same_session = target.umo == event_umo
+    else:
+        cur = current_target(event)
+        same_session = bool(
+            cur is not None and cur.kind == target.kind and cur.ident == target.ident
+        )
+    umo = target.umo or (event_umo if same_session else "")
     errors: List[str] = []
 
     # 1) 同会话：用事件自己的发送通道（被动回复）
@@ -327,6 +336,8 @@ async def _send_via_native(event: Any, target: Target, path: Path, name: str) ->
         except Exception as exc:  # noqa: BLE001
             errors.append(f"send_message: {str(exc)[:150]}")
 
+    if not same_session and not umo:
+        return False, "跨会话发送缺少目标会话标识，无法主动推送"
     if not errors:
         return False, "这个平台没有可用的发送接口"
     return False, " / ".join(errors)
@@ -361,8 +372,13 @@ async def _send_via_http(cfg: SendCfg, target: Target, path: Path, name: str) ->
                 text = await resp.text()
                 if resp.status != 200:
                     return False, f"HTTP {resp.status}: {text[:160]}"
-                if '"status":"failed"' in text.replace(" ", "") or '"retcode":' in text and '"retcode":0' not in text.replace(" ", ""):
-                    return False, text[:160]
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    return True, ""
+                bad = _action_failed(data)
+                if bad:
+                    return False, bad[:160]
                 return True, ""
     except Exception as exc:  # noqa: BLE001
         return False, str(exc)[:200]
