@@ -463,8 +463,110 @@ def main() -> int:
     print(("  [OK] " if ok_lines and not fails else "  [X ] ") + f"存文件 -> {ok_lines} {fails}")
     recent = st.recent(5)
     print(("  [OK] " if len(recent) == 1 else "  [X ] ") + f"收件箱 -> {[(r.id, r.name, r.size) for r in recent]}")
-    gone = not inc_src.exists()
-    print(("  [OK] " if gone else "  [X ] ") + "源文件已移入收件箱")
+    copied = (
+        inc_src.exists()
+        and len(recent) == 1
+        and Path(recent[0].path).is_file()
+        and Path(recent[0].path).read_text(encoding="utf-8") == "from qq"
+    )
+    print(("  [OK] " if copied else "  [X ] ") + "源文件保留副本（不再搬走协议端缓存）")
+    ok = ok and copied
+
+    # 引用回复里的文件也能收
+    class ReplyComp:
+        type = "reply"
+
+        def __init__(self, chain):
+            self.chain = chain
+
+    ev_reply = FakeEvent()
+    ev_reply.message_obj = types.SimpleNamespace(
+        message=[ReplyComp([FakeFileComp("quoted.txt", file=str(inc_src))])],
+        group_id="1000",
+    )
+    found_reply = receiver.iter_incoming(ev_reply)
+    reply_ok = len(found_reply) == 1 and found_reply[0].name == "quoted.txt"
+    print(("  [OK] " if reply_ok else "  [X ] ") + f"引用消息文件识别 -> {[i.name for i in found_reply]}")
+    ok = ok and reply_ok
+
+    # ---------------- 收件箱重发 / 转私聊 / 打包过滤 ---------------- #
+    print("\n[新功能]")
+    saved_path = plugin.store.dest_for("saved.txt")
+    saved_path.write_text("from qq", encoding="utf-8")
+    saved_rec = plugin.store.add(saved_path, "saved.txt", source="test")
+
+    async def send_inbox(ev, text):
+        ev.message_str = text
+        out = []
+        async for item in plugin._impl_get(ev, ("取",)):
+            out.append(item)
+        return out
+
+    ev_inbox = FakeEvent()
+    before_calls = len(calls)
+    out_inbox = asyncio.run(send_inbox(ev_inbox, f"/取 #{saved_rec.id}"))
+    inbox_ok = (
+        bool(out_inbox)
+        and "已发送 1 个文件" in out_inbox[0][1]
+        and (bool(ev_inbox.sent_chains) or len(calls) > before_calls)
+    )
+    print(("  [OK] " if inbox_ok else "  [X ] ") + f"/取 #编号 重发 -> {out_inbox[0][1][:40] if out_inbox else out_inbox}")
+    ok = ok and inbox_ok
+
+    tgt_priv, err_priv = plugin._parse_target(ev_inbox, "q123456")
+    priv_ok = (
+        tgt_priv is not None
+        and tgt_priv.kind == "private"
+        and tgt_priv.ident == "123456"
+        and tgt_priv.umo == "aiocqhttp:FriendMessage:123456"
+    )
+    print(("  [OK] " if priv_ok else "  [X ] ") + f"/转 q123456 -> {tgt_priv} {err_priv}")
+    ok = ok and priv_ok
+
+    tgt_grp, _ = plugin._parse_target(ev_inbox, "群123456")
+    grp_ok = tgt_grp is not None and tgt_grp.kind == "group" and tgt_grp.ident == "123456"
+    print(("  [OK] " if grp_ok else "  [X ] ") + f"/转 群123456 -> {tgt_grp}")
+    ok = ok and grp_ok
+
+    paths_mod = importlib.import_module("transfer.paths")
+    zroot = tmp / "zroot"
+    (zroot / "sub").mkdir(parents=True)
+    (zroot / "sub" / "ok.txt").write_text("zip me", encoding="utf-8")
+    (zroot / "sub" / ".env").write_text("SECRET=1", encoding="utf-8")
+    zpath, zsize = paths_mod.make_zip([zroot], tmp / "out.zip", roots=[zroot], allow_all=False)
+    import zipfile
+    with zipfile.ZipFile(zpath) as zf:
+        names = zf.namelist()
+    zip_ok = any(n.endswith("ok.txt") for n in names) and not any(".env" in n for n in names)
+    print(("  [OK] " if zip_ok else "  [X ] ") + f"打包过滤敏感文件 -> {names}")
+    ok = ok and zip_ok
+
+    try:
+        paths_mod.make_zip(
+            [zroot], tmp / "too_big.zip", roots=[zroot], allow_all=False, max_bytes=10
+        )
+        limit_ok = False
+        limit_msg = "没有抛出 ZipLimitExceeded"
+    except paths_mod.ZipLimitExceeded as exc:
+        limit_ok = not (tmp / "too_big.zip").exists()
+        limit_msg = f"ZipLimitExceeded({exc.size})"
+    print(("  [OK] " if limit_ok else "  [X ] ") + f"打包超限提前停 -> {limit_msg}")
+    ok = ok and limit_ok
+
+    # 跨会话 /转 不能误用当前会话的 event.send
+    class CrossEvent(FakeEvent):
+        async def send(self, chain):
+            raise AssertionError("跨会话不该走 event.send")
+
+    async def try_cross():
+        ev = CrossEvent()
+        tgt = senders.Target(kind="private", ident="123456", umo="aiocqhttp:FriendMessage:123456")
+        return await senders.deliver(ev, tgt, [(sample, "hello.txt")], senders.SendCfg(mode="native")), ev
+
+    rcross, evcross = asyncio.run(try_cross())
+    cross_ok = rcross.ok and bool(evcross.context.sent) and evcross.context.sent[0][0] == "aiocqhttp:FriendMessage:123456"
+    print(("  [OK] " if cross_ok else "  [X ] ") + f"跨会话 native 走 context -> {rcross.strategy} {evcross.context.sent[:1]}")
+    ok = ok and cross_ok
 
     return 0 if ok else 1
 
